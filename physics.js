@@ -19,6 +19,38 @@ const len = (x, y) => { const d = dot(x, y, x, y); return d < 0 ? 0 : trunc(Math
 const dist = (ax, ay, bx, by) => f(Math.hypot(ax - bx, ay - by));
 const rebound = v => trunc(f(v * -CFG.bounce));
 
+// ---------- 斜面（CL.initAccleration / atZone / Triangle） ----------
+// facet.png 上各顶点的 [x, y, 高度]，取自 resources.arsc
+const P = [[20, 579, -46], [-213, 320, 0], [-222, 80, -75], [258, 121, -32], [40, -85, 34], [361, 498, 90],
+  [723, 559, -14], [863, 479, 34], [683, 0, 82], [880, -40, 16], [549, 289, 66]];
+const FACETS = [[3, 10, 5], [3, 5, 0], [3, 0, 1], [3, 1, 2], [3, 2, 4], [3, 4, 8], [3, 8, 10], [10, 8, 9], [10, 9, 7], [7, 6, 10], [10, 6, 5]]
+  .map(ids => {
+    const [a, b, c] = ids.map(i => P[i]);
+    const u = b.map((v, i) => v - a[i]), w = c.map((v, i) => v - b[i]);
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]].map(v => trunc(v / 100));
+    const l = trunc(Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]));
+    // 原版把竖直向量的 z 留成 0，这里照搬
+    const flat = [n[0], n[1], 0], fl = trunc(Math.sqrt(n[0] * n[0] + n[1] * n[1]));
+    const cos = trunc((flat[0] * n[0] + flat[1] * n[1]) / fl) / l;
+    const acc = i => trunc(f(f(n[i] * CFG.gravity) * f(9.80665)) * cos / l);
+    const ac = [c[0] - a[0], c[1] - a[1]], ab = [b[0] - a[0], b[1] - a[1]];
+    const d00 = dot(...ac, ...ac), d01 = dot(...ac, ...ab), d11 = dot(...ab, ...ab), inv = 1 / (d00 * d11 - d01 * d01);
+    return { ax: acc(0), ay: acc(1), has(x, y) {
+      const d02 = dot(...ac, x - a[0], y - a[1]), d12 = dot(...ab, x - a[0], y - a[1]);
+      const p = (d11 * d02 - d01 * d12) * inv, q = (d00 * d12 - d01 * d02) * inv;
+      return p > 0 && q > 0 && p + q < 1;
+    } };
+  });
+function zoneAt(x, y, vx, vy) {
+  for (let n = 0; n < 200; n++) {
+    const i = FACETS.findIndex(t => t.has(x, y));
+    if (i >= 0) return i;
+    vx = vx >> 10 || 5; vy = vy >> 10 || 5;       // 正好压在棱上：沿速度方向挪一点再判断
+    x += vx; y += vy;
+  }
+  return -1;
+}
+
 export class Ball {
   constructor(level, onHit = () => {}) {
     this.onHit = onHit;
@@ -27,14 +59,23 @@ export class Ball {
     this.end = level.end.map(big);
     this.begin = level.begin.map(big);
     this.sens = [0, 0, 9.8];
+    this.facet = level.facet;
+    this.zone = -1;
     this.reset();
   }
 
   reset() {
     [this.x, this.y] = this.begin;
+    this.nx = this.x; this.ny = this.y;
     this.px = this.x; this.py = this.y;   // 上一步的位置，仅用于画面插值
     this.vx = this.vy = this.ax = this.ay = 0;
     this.holeIndex = -1;
+  }
+
+  // 从存档恢复位置和速度
+  restore(x, y, vx, vy) {
+    this.x = this.nx = this.px = x; this.y = this.ny = this.py = y;
+    this.vx = vx; this.vy = vy;
   }
 
   // 参数按安卓竖屏机身坐标系，单位 m/s²（onSensorChanged）
@@ -55,6 +96,7 @@ export class Ball {
 
     this.ax = trunc(f(this.sens[1] * CFG.gravity));
     this.ay = trunc(f(this.sens[0] * CFG.gravity));
+    if (this.facet) this.slope();
     const friction = trunc(abs(f(this.sens[2] * CFG.friction)));
     this.vx += this.ax * 2;
     this.vy += this.ay * 2;
@@ -81,6 +123,19 @@ export class Ball {
     }
     this.x = this.nx; this.y = this.ny;
     return null;
+  }
+
+  // 滚过棱线时可能触发震动，然后叠加所在三角面的加速度
+  slope() {
+    const z = zoneAt(this.nx >> 10, this.ny >> 10, this.vx, this.vy);
+    if (z < 0) return;
+    if (z !== this.zone) {
+      const o = FACETS[this.zone < 0 ? z : this.zone];
+      const v = trunc(dot(this.vx, this.vy, o.ax, o.ay) / len(o.ax, o.ay));
+      if (v >= HIT / 2 || -v >= HIT) this.onHit();
+      this.zone = z;
+    }
+    this.ax += FACETS[z].ax; this.ay += FACETS[z].ay;
   }
 
   // bounce=true 是反弹（*Fix），false 是把球停在墙外的二次修正（*Control）

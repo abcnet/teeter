@@ -9,13 +9,13 @@ ctx.imageSmoothingQuality = 'high';
 // ---------- 文字（取自原版 resources.arsc） ----------
 const TEXT = {
   en: { level: 'Level %d completed', time: 'Level time', tries: 'Level attempts', total: 'Total time', totalTries: 'Total attempts',
-    quit: 'Do you want to quit?', cont: 'Do you want to continue playing?', resume: 'Resume', restart: 'Restart', yes: 'Yes', no: 'No',
+    quit: 'Do you want to quit?', cont: 'Do you want to continue playing?', resume: 'Resume', restart: 'Restart', quitBtn: 'Quit', rank: 'High scores', yes: 'Yes', no: 'No',
     start: 'Tap to start', loading: 'Loading…', denied: 'Motion access denied. Close the browser tab, reopen it and allow access.',
-    nosensor: 'No motion data. Open this page on a phone over HTTPS (or use the arrow keys).', again: 'Tap to play again', fail: 'Could not load the game. Please reload.' },
+    nosensor: 'No motion data. Open this page on a phone over HTTPS (or use the arrow keys).', fail: 'Could not load the game. Please reload.' },
   zh: { level: '第 %d 关', time: '过关时间', tries: '过关尝试次数', total: '总时间', totalTries: '总次数',
-    quit: '是否退出?', cont: '是否继续进行游戏?', resume: '继续', restart: '重新开始', yes: '是', no: '否',
+    quit: '是否退出?', cont: '是否继续进行游戏?', resume: '继续', restart: '重新开始', quitBtn: '退出', rank: '最高得分', yes: '是', no: '否',
     start: '点一下屏幕开始', loading: '加载中…', denied: '没有获得动作传感器权限。请关闭此网页后重新打开，并选择允许。',
-    nosensor: '没有收到传感器数据。请用手机通过 HTTPS 打开（电脑可用方向键）。', again: '点一下屏幕再玩一次', fail: '加载失败，请刷新页面。' },
+    nosensor: '没有收到传感器数据。请用手机通过 HTTPS 打开（电脑可用方向键）。', fail: '加载失败，请刷新页面。' },
 };
 const T = navigator.language.startsWith('zh') ? TEXT.zh : TEXT.en;
 const FONT = '"Droid Sans", Roboto, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif';
@@ -31,7 +31,7 @@ async function loadImages() {
   const one = async (k, s) => { img[k] = await loadImage(s); };
   const many = async (k, dir, n) => { img[k] = await Promise.all(Array.from({ length: n }, (_, i) => loadImage(`${dir}/${pad(i + 1)}.png`))); };
   await Promise.all([one('ball', 'ball.png'), one('end', 'end.png'), one('endAnim', 'end_anim.png'), one('hole', 'hole.png'),
-    one('shadow', 'shadow.png'), one('maze', 'maze.jpg'), one('splashBg', 'splash/bg.png'),
+    one('shadow', 'shadow.png'), one('maze', 'maze.jpg'), one('facet', 'facet.png'), one('splashBg', 'splash/bg.png'),
     many('splash', 'splash', 60), many('holeAnim', 'hole_anim', 20)]);
 }
 
@@ -91,7 +91,8 @@ function readSensor() {
 function buildBackground(level) {
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
-  g.drawImage(img.maze, 0, 0);
+  const base = level.facet ? img.facet : img.maze;
+  g.drawImage(base, 0, 0);
   const round = (im, [x, y], size) => g.drawImage(im, x - size / 2, y - size / 2, size, size);
   round(img.end, level.end, 1.3 * CFG.end * 2);
   level.holes.forEach(h => round(img.hole, h, 1.1 * CFG.hole * 2));
@@ -105,12 +106,11 @@ function buildBackground(level) {
     part(sh.width - m, sh.height - m - h, r, t, m, h + m);
     part(0, sh.height - m, l - m, b, w + m, m);
   }
-  for (const [l, t, r, b] of level.walls) g.drawImage(img.maze, l, t, r - l, b - t, l, t, r - l, b - t);
+  for (const [l, t, r, b] of level.walls) g.drawImage(base, l, t, r - l, b - t, l, t, r - l, b - t);
   return c;
 }
 
 // ---------- 游戏流程 ----------
-const LEVEL_COUNT = 32;
 const HOLE_MS = Array.from({ length: 20 }, (_, i) => 45 - 2 * i);
 const SPLASH_MS = Array.from({ length: 60 }, (_, i) => i < 30 ? 25 : 50);
 const END_MS = Array(32).fill(50);
@@ -120,18 +120,47 @@ const frameAt = (ms, t) => { let i = 0; while (i < ms.length - 1 && t >= ms[i]) 
 const untilLast = ms => sum(ms) - ms[ms.length - 1];
 
 let scene = 'loading', since = performance.now(), message = '';
-let level = 0, ball, bg, acc = 0, dialog = null, splashSound = false;
+let level = 0, ball, bg, acc = 0, dialog = null, splashSound = false, ranks = [], rankRow = -1;
 const stats = { levelTime: 0, totalTime: 0, tries: 0, totalTries: 1 };
 const go = (s, now = performance.now()) => { scene = s; since = now; };
 
+// 进度和排行榜存在本机浏览器里（原版是 current.state 和 rank.list）
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem('teeter.' + k)); } catch { return null; } },
+  set(k, v) { try { v === null ? localStorage.removeItem('teeter.' + k) : localStorage.setItem('teeter.' + k, JSON.stringify(v)); } catch {} },
+};
+function save() {
+  if (scene === 'end' || scene === 'score') {      // 已过关：存下一关的开头
+    store.set('state', level + 1 < LEVELS.length ? { level: level + 1, stats: { ...stats, levelTime: 0, tries: 0 } } : null);
+  } else if (scene === 'play' || scene === 'hole') {
+    const running = scene === 'play' && !dialog ? performance.now() - since : 0;
+    store.set('state', { level, stats: { ...stats, levelTime: stats.levelTime + running },
+      ball: scene === 'play' ? [ball.x, ball.y, ball.vx, ball.vy] : null });
+  }
+}
+function savedState() {
+  const s = store.get('state');
+  return s && LEVELS[s.level] && ['levelTime', 'totalTime', 'tries', 'totalTries'].every(k => Number.isFinite(s.stats?.[k])) ? s : null;
+}
+
+function setLevel(i) { level = i; ball = new Ball(LEVELS[i], onHit); bg = buildBackground(LEVELS[i]); }
 function loadLevel(i) {
-  level = i; ball = new Ball(LEVELS[i], onHit); bg = buildBackground(LEVELS[i]);
+  setLevel(i);
   stats.levelTime = 0; stats.tries = 0;
-  begin();
+  begin(); save();
 }
 function newGame() {
   Object.assign(stats, { totalTime: 0, totalTries: 1 });
   loadLevel(0);
+}
+// 有存档时先停在原处，询问是否继续
+function startGame() {
+  const s = savedState();
+  if (!s) return newGame();
+  Object.assign(stats, s.stats);
+  setLevel(s.level);
+  if (s.ball?.length === 4 && s.ball.every(Number.isInteger)) ball.restore(...s.ball);
+  begin(); dialog = 'continue';
 }
 // 球淡入，1 秒后才开始滚动
 function begin() { acc = 0; go('play'); }
@@ -139,19 +168,25 @@ function begin() { acc = 0; go('play'); }
 function pause(kind) {
   if (scene !== 'play' || dialog) return;
   stats.levelTime += performance.now() - since;
-  dialog = kind;
+  dialog = kind; save();
 }
 function answer(i) {
   const kind = dialog; dialog = null;
   if (kind === 'quit') i === 0 ? go('title') : begin();
   else i === 0 ? begin() : newGame();
 }
+function showRanks(now) {
+  const all = [...(store.get('rank') ?? []).filter(Number.isFinite), stats.totalTime].sort((a, b) => a - b);
+  ranks = all.slice(0, 5); rankRow = ranks.lastIndexOf(stats.totalTime);
+  store.set('rank', ranks); store.set('state', null);
+  go('rank', now);
+}
 
 function update(now) {
   if (scene === 'splash') {
     const t = now - since - 500;
     if (!splashSound && t >= sum(SPLASH_MS.slice(0, 30))) { splashSound = true; play('level_complete'); }
-    if (t >= untilLast(SPLASH_MS) + 1500) newGame();
+    if (t >= untilLast(SPLASH_MS) + 1500) startGame();
   } else if (scene === 'play' && !dialog) {
     ball.setSensor(...readSensor());
     const due = now - since - 1000 - acc;
@@ -161,21 +196,21 @@ function update(now) {
       const r = ball.step();
       if (r === 'hole') {
         stats.tries++; stats.levelTime += now - since;
-        play('hole'); vibrate([0, 25, 100, 50, 60, 40]); go('hole', now); break;
+        play('hole'); vibrate([0, 25, 100, 50, 60, 40]); go('hole', now); save(); break;
       }
       if (r === 'end') {
         stats.levelTime += now - since; stats.totalTime += stats.levelTime;
         stats.tries++; stats.totalTries += stats.tries - 1;
-        play(level + 1 >= LEVEL_COUNT ? 'game_complete' : 'level_complete');
-        vibrate([0, 25, 100, 20, 80, 15]); go('end', now); break;
+        play(level + 1 >= LEVELS.length ? 'game_complete' : 'level_complete');
+        vibrate([0, 25, 100, 20, 80, 15]); go('end', now); save(); break;
       }
     }
   } else if (scene === 'hole' && now - since >= untilLast(HOLE_MS)) {
     ball.reset(); begin();
   } else if (scene === 'end' && now - since >= untilLast(END_MS)) {
     go('score', now);
-  } else if (scene === 'score' && now - since >= 3000 && level + 1 < LEVELS.length) {
-    loadLevel(level + 1);
+  } else if (scene === 'score' && now - since >= 3000) {
+    level + 1 < LEVELS.length ? loadLevel(level + 1) : showRanks(now);
   }
 }
 
@@ -200,11 +235,26 @@ function drawBall(now) {
   ctx.globalAlpha = 1;
 }
 const clock = ms => { const s = Math.trunc(ms / 1000); return [s / 3600, s / 60 % 60, s % 60].map(v => pad(Math.trunc(v))).join(':'); };
-function drawScore(now) {
+function drawScore() {
   text(T.level.replace('%d', level + 1), W / 2, 75, 51, { align: 'center', bold: true });
   [[T.time, clock(stats.levelTime), 210], [T.tries, stats.tries, 258], [T.total, clock(stats.totalTime), 350], [T.totalTries, stats.totalTries, 398]]
     .forEach(([k, v, y]) => { text(k, 120, y, 30, { bold: true }); text(v, W - 120, y, 30, { align: 'right', bold: true }); });
-  if (level + 1 >= LEVELS.length && now - since > 3000) text(T.again, W / 2, 450, 20, { align: 'center', color: '#9c3' });
+}
+const RANK_BUTTONS = [[150, 380, 246, 66], [404, 380, 246, 66]];
+function drawButtons(rects, labels) {
+  rects.forEach(([x, y, w, h], i) => {
+    ctx.fillStyle = '#4a4a4a'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 5); ctx.fill();
+    text(labels[i], x + w / 2, y + h / 2, 26, { align: 'center' });
+  });
+}
+function drawRanks() {
+  text(T.rank, W / 2, 60, 51, { align: 'center', bold: true });
+  ranks.forEach((ms, i) => {
+    const y = 140 + i * 44, mine = i === rankRow;
+    if (mine) { ctx.fillStyle = '#fff'; ctx.fillRect(150, y - 21, W - 300, 42); }
+    text(clock(ms), W / 2, y, 36, { align: 'center', color: mine ? '#000' : '#fff' });
+  });
+  drawButtons(RANK_BUTTONS, [T.restart, T.quitBtn]);
 }
 const BUTTONS = [[180, 270, 212, 60], [408, 270, 212, 60]];
 function drawDialog() {
@@ -214,11 +264,7 @@ function drawDialog() {
   text('Teeter', 184, 162, 28, { bold: true });
   ctx.fillStyle = '#8c2'; ctx.fillRect(160, 188, 480, 2);
   text(dialog === 'quit' ? T.quit : T.cont, W / 2, 230, 26, { align: 'center' });
-  const labels = dialog === 'quit' ? [T.yes, T.no] : [T.resume, T.restart];
-  BUTTONS.forEach(([x, y, w, h], i) => {
-    ctx.fillStyle = '#4a4a4a'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 5); ctx.fill();
-    text(labels[i], x + w / 2, y + h / 2, 26, { align: 'center' });
-  });
+  drawButtons(BUTTONS, dialog === 'quit' ? [T.yes, T.no] : [T.resume, T.restart]);
 }
 function draw(now) {
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
@@ -230,7 +276,8 @@ function draw(now) {
   } else if (scene === 'splash') {
     const a = t - 500, fade = (a - untilLast(SPLASH_MS) - 500) / 1000;
     drawSplash(a < 0 ? null : frameAt(SPLASH_MS, a), 1 - Math.max(0, Math.min(1, fade)));
-  } else if (scene === 'score') drawScore(now);
+  } else if (scene === 'score') drawScore();
+  else if (scene === 'rank') drawRanks();
   else {
     ctx.drawImage(bg, 0, 0);
     if (scene === 'play') drawBall(now);
@@ -264,14 +311,19 @@ function toGame(e) {
 let wake = null, asking = false;
 async function keepAwake() { try { wake = await navigator.wakeLock?.request('screen'); } catch {} }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) pause('continue');
+  if (document.hidden) { pause('continue'); save(); }
   else if (scene !== 'title' && scene !== 'loading') { keepAwake(); audio.ctx?.resume().catch(() => {}); }
 });
 
+addEventListener('pagehide', save);
+
+const hit = (rects, e) => {
+  const [x, y] = toGame(e);
+  return rects.findIndex(([bx, by, w, h]) => x >= bx && x <= bx + w && y >= by && y <= by + h);
+};
 canvas.addEventListener('click', async e => {
   if (dialog) {
-    const [x, y] = toGame(e);
-    const i = BUTTONS.findIndex(([bx, by, w, h]) => x >= bx && x <= bx + w && y >= by && y <= by + h);
+    const i = hit(BUTTONS, e);
     if (i >= 0) answer(i);
     unlockAudio();
   } else if (scene === 'title' && !asking) {
@@ -288,11 +340,14 @@ canvas.addEventListener('click', async e => {
       if (!sensorSeen) { message = T.nosensor; go('title'); }
     }, 2500);
   } else if (scene === 'play') pause('quit');
-  else if (scene === 'score' && level + 1 >= LEVELS.length && performance.now() - since > 3000) newGame();
+  else if (scene === 'rank') {
+    const i = hit(RANK_BUTTONS, e);
+    if (i === 0) newGame(); else if (i === 1) go('title');
+  }
 });
 
 function loop(now) { update(now); draw(now); requestAnimationFrame(loop); }
 requestAnimationFrame(loop);
 loadImages().then(() => go('title'), e => { console.error(e); message = T.fail; go('error'); });
 
-if (new URLSearchParams(location.search).has('debug')) window.teeter = { get ball() { return ball; }, get scene() { return scene; }, get stats() { return stats; }, audio };
+if (new URLSearchParams(location.search).has('debug')) window.teeter = { load: loadLevel, get level() { return level; }, get dialog() { return dialog; }, get ball() { return ball; }, get scene() { return scene; }, get stats() { return stats; }, audio };
